@@ -1,0 +1,30 @@
+# 本地私有配置与凭据（绝不入仓库）
+xray-client.json
+xray-client.json.*
+local-paths.json
+allowed-networks.txt
+net-deny.txt
+
+# 运行状态与日志
+tunnel.pause
+logs/
+*.alive
+switch.lock
+__pycache__/
+*.pyc
+
+# 历史归档与备份（本地留底）
+_archive/
+*.bak*
+
+# 个人诊断/凭据脚本与历史文档（不公开）
+probe_rtt.py
+probe_tunnel.py
+refresh_dsh_cred.py
+sync_codex_cred.py
+登录*.cmd
+运维手册.md
+运维手册.md.*
+验收报告-出站闸门.md
+验收报告-出站闸门.md.*
+实切验收-runbook.md

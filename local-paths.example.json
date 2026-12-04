@@ -1,0 +1,5 @@
+{
+  "xray": "C:\\path\\to\\xray.exe",
+  "extra_apps": ["C:\\path\\to\\your-ai-app.exe"],
+  "legacy_autostart": []
+}
