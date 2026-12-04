@@ -13,6 +13,7 @@ r"""GPT 出口服务（本地 AI 助手专用，本身不含任何模型逻辑�
 """
 
 import ctypes
+import ipaddress
 import json
 import os
 import re
@@ -248,9 +249,10 @@ def socks_connect(host, port, timeout=15):
     return s
 
 
-# ---------- 分流：只有 AI 系域名走隧道，其它一律直连 ----------
-# 为什么必须分流：本地助手所有外发都经过这个代理，如果 DeepSeek/千问那条也绕到远端 VM，
-# 既慢又依赖隧道；隧道一断就整只助手哑掉。所以只把真正需要出口的域名送进隧道。
+# ---------- 分流（2026-12-04 起按应用）：Chrome 全隧道、Edge 全直连 ----------
+# 其它应用仍按域名：AI/Google 系走隧道，其余直连优先、直连失败回落隧道。
+# 为什么不能一律走隧道：本地助手所有外发都经过这个代理，DeepSeek/千问那条
+# 也绕到远端 VM 既慢又依赖隧道；隧道一断就整只助手哑掉。
 # 2026-11-29 加：Google / Gemini / Antigravity 系（浏览器与 IDE 共用同一批域名）。
 GOOGLE_SUFFIXES = (
     "google.com", "google", "googleapis.com", "gstatic.com", "googleusercontent.com",
@@ -277,8 +279,13 @@ def needs_tunnel(host):
 # 路径锚定到本机安装目录。只有标出的数字版本段随升级变化。
 _CODEX_APP = r"C:\Program Files\WindowsApps\OpenAI.Codex_{version}_x64__2p2nqsd0c76g0\app"
 _EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application"
+_CHROME_APP = r"C:\Program Files\Google\Chrome\Application"
 _ANTIGRAVITY = os.path.expandvars(r"%LOCALAPPDATA%\Programs\antigravity")
 _GEMINI = os.path.expandvars(r"%LOCALAPPDATA%\Google\Gemini")
+
+# 浏览器单独成组：Chrome 全部走隧道，Edge 全部直连（2026-12-04 用户定）。
+_CHROME_WHITELIST = (_CHROME_APP + r"\chrome.exe",)
+_EDGE_WHITELIST = (_EDGE + r"\msedge.exe", _EDGE + r"\{version}\msedge.exe")
 
 
 def _extra_app_paths():
@@ -298,9 +305,7 @@ APP_WHITELIST = (
     (os.path.expandvars(r"%APPDATA%\npm\node_modules\@openai\codex\node_modules")
      + r"\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe"),
     _CODEX_APP + r"\resources\codex-windows-sandbox.exe",  # 预留位置，待实际进程确认
-    _EDGE + r"\msedge.exe",
-    _EDGE + r"\{version}\msedge.exe",
-    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+) + _CHROME_WHITELIST + _EDGE_WHITELIST + (
     _ANTIGRAVITY + r"\Antigravity.exe",
     _ANTIGRAVITY + r"\resources\bin\language_server.exe",
     _GEMINI + r"\Gemini.exe",
@@ -308,26 +313,38 @@ APP_WHITELIST = (
     _GEMINI + r"\app-{version}\Gemini.exe",
     _GEMINI + r"\app-{version}\GeminiAppLauncher.exe",
 ) + _extra_app_paths()
-_PATH_RULES = tuple(re.compile(re.escape(os.path.normcase(path)).replace(
-    re.escape("{version}"), r"[0-9]+(?:\.[0-9]+){1,3}")) for path in APP_WHITELIST)
 
 
-def _path_allowed(path):
+def _compile_rules(paths):
+    return tuple(re.compile(re.escape(os.path.normcase(path)).replace(
+        re.escape("{version}"), r"[0-9]+(?:\.[0-9]+){1,3}")) for path in paths)
+
+
+_PATH_RULES = _compile_rules(APP_WHITELIST)
+_CHROME_RULES = _compile_rules(_CHROME_WHITELIST)
+_EDGE_RULES = _compile_rules(_EDGE_WHITELIST)
+
+
+def _canonical_path(path):
     if not os.path.splitdrive(path)[0] or not os.path.isabs(path):
-        return False
+        return None
     try:
         # Windows realpath 展开 8.3 短名、符号链接和目录联接。
         resolved = os.path.realpath(path, strict=True)
     except FileNotFoundError:
         if path.endswith(" "):
-            return _path_allowed(path.rstrip(" "))
-        return False
+            return _canonical_path(path.rstrip(" "))
+        return None
     except (OSError, ValueError):
-        return False
+        return None
     if resolved.startswith("\\\\?\\"):
         resolved = resolved[4:]
-    canonical = os.path.normcase(resolved)
-    return any(rule.fullmatch(canonical) for rule in _PATH_RULES)
+    return os.path.normcase(resolved)
+
+
+def _path_allowed(path):
+    canonical = _canonical_path(path)
+    return bool(canonical) and any(rule.fullmatch(canonical) for rule in _PATH_RULES)
 
 
 import ctypes.wintypes as wt
@@ -421,11 +438,15 @@ def _snapshot_name(pid):
     return None
 
 
-def client_allowed(peer_port):
-    # 2026-12-03 第二轮审计改：拿不到连接来源端口、或查不到对应进程时，
-    # 原实现返回 (False, "<unknown>")，调用方据此把请求改成「直连」——而这里
-    # 处理的全是受保护域名，直连意味着从本机公网出口直接出去，正是要避免的。
-    # 身份判不清一律终止这条请求（handle 里会关掉连接），不退回直连。
+def client_class(peer_port):
+    """判定发起连接的进程：返回 (allowed, name, kind)。
+
+    kind：chrome＝全部走隧道；edge＝全部直连；other＝按域名规则。
+    2026-12-03 第二轮审计改：拿不到连接来源端口、或查不到对应进程时，
+    原实现返回 (False, "<unknown>")，调用方据此把请求改成「直连」——而这里
+    处理的全是受保护域名，直连意味着从本机公网出口直接出去，正是要避免的。
+    身份判不清一律终止这条请求（handle 里会关掉连接），不退回直连。
+    """
     if not peer_port:
         raise PermissionError("client-port-unknown")
     pid = _client_pid(peer_port)
@@ -437,7 +458,23 @@ def client_allowed(peer_port):
         raise PermissionError("client-path-unknown")
     name = os.path.basename(path)
     allowed = _path_allowed(path)
-    log_throttled(("app", name, allowed), "分流：%s -> %s" % (name, "隧道" if allowed else "直连"))
+    kind = "other"
+    if allowed:
+        canonical = _canonical_path(path)
+        if canonical:
+            if any(rule.fullmatch(canonical) for rule in _CHROME_RULES):
+                kind = "chrome"
+            elif any(rule.fullmatch(canonical) for rule in _EDGE_RULES):
+                kind = "edge"
+    label = {"chrome": "隧道(全部)", "edge": "直连(全部)"}.get(
+        kind, "隧道(按域名)" if allowed else "直连(按域名)")
+    log_throttled(("app", name, allowed, kind), "分流：%s -> %s" % (name, label))
+    return allowed, name, kind
+
+
+def client_allowed(peer_port):
+    """兼容旧调用：只关心是否在白名单内。"""
+    allowed, name, _kind = client_class(peer_port)
     return allowed, name
 
 
@@ -474,33 +511,183 @@ def _mark_fail(host, port):
                 _fail_until.pop(k, None)
 
 
-def open_upstream(host, port, timeout=15, peer_port=None):
-    """受保护域名先检查网络许可，再按进程分流。"""
-    use_tunnel = needs_tunnel(host)
-    pname = "?"
-    if use_tunnel:
-        # handle() 按异常文本限频；同一原因共用一个键，与域名和端口无关。
-        if os.path.exists(PAUSE_FILE):
-            raise PermissionError("paused")
-        state = _net_state
-        if state is not True:
-            raise PermissionError("net-denied" if state is False else "net-unknown")
-        allowed, pname = client_allowed(peer_port)
-        use_tunnel = bool(allowed)
-    if use_tunnel and _fail_cached(host, port):
-        raise OSError("负缓存：%s:%d 刚失败过，跳过本轮重试" % (host, port))
+# ---------- 按应用 + 域名的路由策略（2026-12-04 用户定） ----------
+# Chrome：所有网站都走隧道；Edge：一律直连；
+# 其它应用：AI/Google 域名照旧走隧道，其余域名直连优先、直连失败才回落隧道。
+DIRECT_PROBE_TIMEOUT = 2.5     # 直连试探上限，失败尽快回落，避免页面长时间卡住
+DIRECT_FAIL_TTL = 300.0        # 直连失败记忆：期间该域名直接走隧道，不再每次等 2.5 秒
+_direct_fail_until = {}
+_direct_fail_lock = threading.Lock()
+_policy_seen = None
+
+
+def _direct_fail_cached(host, port):
+    key = ((host or "").lower(), port)
+    now = time.time()
+    with _direct_fail_lock:
+        until = _direct_fail_until.get(key)
+        if not until:
+            return False
+        if until > now:
+            return True
+        _direct_fail_until.pop(key, None)
+        return False
+
+
+def _mark_direct_fail(host, port):
+    key = ((host or "").lower(), port)
+    now = time.time()
+    with _direct_fail_lock:
+        _direct_fail_until[key] = now + DIRECT_FAIL_TTL
+        if len(_direct_fail_until) > 512:
+            for k in [k for k, v in _direct_fail_until.items() if v <= now]:
+                _direct_fail_until.pop(k, None)
+
+
+def _reset_direct_memo_on_policy_change():
+    """暂停开关或网络状态变化后，旧的「直连失败」结论不再可信。"""
+    global _policy_seen
+    snap = (os.path.exists(PAUSE_FILE), _net_state)
+    if snap == _policy_seen:
+        return
+    _policy_seen = snap
+    with _direct_fail_lock:
+        _direct_fail_until.clear()
+
+
+def tunnel_gate():
+    """隧道是否允许使用；返回 (是否允许, 原因)。"""
+    if os.path.exists(PAUSE_FILE):
+        return False, "paused"
+    state = _net_state
+    if state is not True:
+        return False, "net-denied" if state is False else "net-unknown"
+    return True, ""
+
+
+def _is_direct_only(host):
+    """本机、内网、无点主机名一律直连，不进隧道。"""
+    h = (host or "").lower().strip("[]").rstrip(".")
+    if not h or h == "localhost" or h.endswith(".local"):
+        return True
     try:
-        if use_tunnel:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return "." not in h
+    return (ip.is_loopback or ip.is_private or ip.is_link_local
+            or ip.is_reserved or ip.is_unspecified or ip.is_multicast)
+
+
+def _direct_connect(host, port, timeout):
+    s = socket.create_connection((host, port), timeout=timeout)
+    s.settimeout(None)
+    return s
+
+
+def _log_up_fail(host, port, route, pname, err):
+    log_throttled(("up", host, port, pname, route),
+                  "上游失败：%s:%d 路由=%s 进程=%s 错误=%r" % (
+                      host, port, route, pname, err))
+
+
+def open_upstream(host, port, timeout=15, peer_port=None):
+    """按「应用 → 域名 → 直连/隧道」决定出口。"""
+    _reset_direct_memo_on_policy_change()
+    pname = "?"
+
+    if _is_direct_only(host):
+        try:
+            return _direct_connect(host, port, timeout)
+        except Exception as e:
+            _log_up_fail(host, port, "直连(本机/内网)", pname, e)
+            raise
+
+    protected = needs_tunnel(host)
+    allowed, kind, ident_error = False, "other", None
+    try:
+        allowed, pname, kind = client_class(peer_port)
+    except PermissionError as e:
+        ident_error = e
+
+    # Chrome：所有网站都走隧道。闸门关闭（暂停/校园网）或隧道刚失败过时退回直连，
+    # 保证浏览器可用。
+    if kind == "chrome":
+        gate_ok, _reason = tunnel_gate()
+        if gate_ok and not _fail_cached(host, port):
+            try:
+                return socks_connect(host, port, timeout)
+            except Exception as e:
+                _mark_fail(host, port)
+                _log_up_fail(host, port, "隧道(Chrome)", pname, e)
+        try:
+            return _direct_connect(host, port, timeout)
+        except Exception as e:
+            _log_up_fail(host, port, "直连(Chrome 回退)", pname, e)
+            raise
+
+    # Edge：一律直连，即使目标是 AI/Google 域名。
+    if kind == "edge":
+        try:
+            return _direct_connect(host, port, timeout)
+        except Exception as e:
+            _log_up_fail(host, port, "直连(Edge)", pname, e)
+            raise
+
+    # 以下为其它应用（Codex、DSH 等）。
+    if ident_error is not None:
+        if protected:
+            raise ident_error
+        # 身份判不清的普通域名：只直连，不猜着走隧道。
+        try:
+            return _direct_connect(host, port, timeout)
+        except Exception as e:
+            _log_up_fail(host, port, "直连(身份不明)", pname, e)
+            raise
+
+    if protected:
+        if not allowed:
+            try:
+                return _direct_connect(host, port, timeout)
+            except Exception as e:
+                _log_up_fail(host, port, "直连(非白名单)", pname, e)
+                raise
+        gate_ok, reason = tunnel_gate()
+        if not gate_ok:
+            raise PermissionError(reason)
+        if _fail_cached(host, port):
+            raise OSError("负缓存：%s:%d 刚失败过，跳过本轮重试" % (host, port))
+        try:
             return socks_connect(host, port, timeout)
-        s = socket.create_connection((host, port), timeout=timeout)
-        s.settimeout(None)
-        return s
-    except Exception as e:
-        if use_tunnel:
+        except Exception as e:
             _mark_fail(host, port)
-        log_throttled(("up", host, port, pname),
-                      "上游失败：%s:%d 路由=%s 进程=%s 错误=%r" % (
-                          host, port, "隧道" if use_tunnel else "直连", pname, e))
+            _log_up_fail(host, port, "隧道", pname, e)
+            raise
+
+    # 普通域名：直连优先；直连失败且许可时回落隧道。
+    gate_ok, _reason = tunnel_gate()
+    if allowed and gate_ok and _direct_fail_cached(host, port):
+        if _fail_cached(host, port):
+            raise OSError("负缓存：%s:%d 刚失败过，跳过本轮重试" % (host, port))
+        try:
+            return socks_connect(host, port, timeout)
+        except Exception as e:
+            _mark_fail(host, port)
+            _log_up_fail(host, port, "隧道(直连失败记忆)", pname, e)
+            raise
+    try:
+        return _direct_connect(host, port, min(timeout, DIRECT_PROBE_TIMEOUT))
+    except Exception as e:
+        if allowed and gate_ok:
+            try:
+                up = socks_connect(host, port, timeout)
+            except Exception as e2:
+                _mark_fail(host, port)
+                _log_up_fail(host, port, "隧道(直连失败回落)", pname, e2)
+                raise
+            _mark_direct_fail(host, port)
+            log("直连不通，已改走隧道：%s:%d 进程=%s 原因=%r" % (host, port, pname, e))
+            return up
+        _log_up_fail(host, port, "直连", pname, e)
         raise
 
 
@@ -552,20 +739,16 @@ PAC_TEXT = (
 
 
 def _ai_pac_text():
-    """只把 AI / Google 系域名交给本机 8899 分流，其余一律直连。
-    这样浏览器与 IDE 不用改命令行、也不用开全局代理就能拿到出口。"""
-    doms = ", ".join('"%s"' % s for s in AI_SUFFIXES)
+    """所有外部域名都交给本机 8899，由它按应用/域名决定直连还是隧道。
+
+    2026-12-04 用户定：Chrome 全部走隧道、Edge 全部直连；
+    其它应用 AI/Google 域名走隧道，其余直连优先、直连失败回落隧道。"""
     return (
         "function FindProxyForURL(url, host) {\n"
         "  if (isPlainHostName(host)) return \"DIRECT\";\n"
         "  if (shExpMatch(host, \"127.*\") || shExpMatch(host, \"localhost\") || shExpMatch(host, \"*.local\")) return \"DIRECT\";\n"
-        "  var doms = [%s];\n"
-        "  for (var i = 0; i < doms.length; i++) {\n"
-        "    var d = doms[i];\n"
-        "    if (host == d || dnsDomainIs(host, \".\" + d)) return \"PROXY 127.0.0.1:%d\";\n"
-        "  }\n"
-        "  return \"DIRECT\";\n"
-        "}\n" % (doms, HTTP_PORT)
+        "  return \"PROXY 127.0.0.1:%d; DIRECT\";\n"
+        "}\n" % HTTP_PORT
     )
 
 
@@ -601,7 +784,7 @@ def handle(conn):
         lines = head.decode("latin-1", "replace").split("\r\n")
         method, target, ver = (lines[0].split(" ") + ["", "", ""])[:3]
 
-        # 本机配置端点：GET /proxy.pac（整机 SOCKS）与 GET /pac-ai.pac（只放 AI/Google 域名）
+        # 本机配置端点：GET /proxy.pac（整机 SOCKS）与 GET /pac-ai.pac（全量交给 8899 按应用分流）
         _t = target.split("://", 1)[-1]
         _path = _t.split("/", 1)[-1].split("?")[0] if "/" in _t else _t
         if _path in ("proxy.pac", "pac-ai.pac"):
